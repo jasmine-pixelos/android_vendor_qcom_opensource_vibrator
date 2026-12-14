@@ -71,12 +71,20 @@ public:
     InputFFDevice();
     int playEffect(int effectId, EffectStrength es, long *playLengthMs);
     int playPrimitive(int primitiveId, float amplitude, long *playLengthMs);
+    int32_t emulatedPrimitiveDuration(int primitiveId);
     int on(int32_t timeoutMs);
     int off();
     int setAmplitude(uint8_t amplitude);
     bool isPresent();
     bool mSupportGain;
     bool mSupportEffects;
+    /*
+     * The driver plays predefined effects but has no primitive support
+     * (no /sys/class/qcom-haptics/primitive_duration, e.g. the 4.19
+     * qti-haptics driver). Primitives are then emulated with the closest
+     * predefined effect so that composed haptics are not dropped.
+     */
+    bool mEmulatePrimitives;
     bool mSupportExternalControl;
     bool mInExternalControl;
 

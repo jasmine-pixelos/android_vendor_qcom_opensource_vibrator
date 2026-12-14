@@ -35,6 +35,7 @@
 #include <log/log.h>
 #include <string.h>
 #include <unistd.h>
+#include <algorithm>
 #include <bits/epoll_event.h>
 #include <sys/ioctl.h>
 #include <sys/epoll.h>
@@ -104,6 +105,7 @@ InputFFDevice::InputFFDevice()
     mVibraFd = INVALID_VALUE;
     mSupportGain = false;
     mSupportEffects = false;
+    mEmulatePrimitives = false;
     mSupportExternalControl = false;
     mCurrAppId = INVALID_VALUE;
     mCurrMagnitude = 0x7fff;
@@ -162,8 +164,16 @@ InputFFDevice::InputFFDevice()
         if (test_bit(FF_CONSTANT, ffBitmask) ||
                 test_bit(FF_PERIODIC, ffBitmask)) {
             mVibraFd = fd;
-            if (test_bit(FF_CUSTOM, ffBitmask))
+            if (test_bit(FF_CUSTOM, ffBitmask)) {
                 mSupportEffects = true;
+#ifndef USE_EFFECT_STREAM
+                char path[64];
+                snprintf(path, sizeof(path), "%s/primitive_duration", HAPTICS_SYSFS);
+                mEmulatePrimitives = access(path, F_OK) != 0;
+                if (mEmulatePrimitives)
+                    ALOGI("no primitive support in driver, emulating primitives with effects");
+#endif
+            }
             if (test_bit(FF_GAIN, ffBitmask))
                 mSupportGain = true;
 
@@ -377,9 +387,71 @@ int InputFFDevice::playEffect(int effectId, EffectStrength es, long *playLengthM
     return play(effectId, INVALID_VALUE, playLengthMs);
 }
 
+/* Closest predefined effect for each primitive, and its nominal length */
+struct EmulatedPrimitive {
+    int effectId;
+    int32_t durationMs;
+};
+
+static EmulatedPrimitive emulatedPrimitive(int primitiveId) {
+    switch (static_cast<CompositePrimitive>(primitiveId)) {
+    case CompositePrimitive::CLICK:
+        return {static_cast<int>(Effect::CLICK), 12};
+    case CompositePrimitive::THUD:
+        return {static_cast<int>(Effect::THUD), 20};
+    case CompositePrimitive::SPIN:
+        return {static_cast<int>(Effect::HEAVY_CLICK), 20};
+    case CompositePrimitive::QUICK_RISE:
+    case CompositePrimitive::SLOW_RISE:
+        return {static_cast<int>(Effect::POP), 15};
+    case CompositePrimitive::QUICK_FALL:
+    case CompositePrimitive::LIGHT_TICK:
+    case CompositePrimitive::LOW_TICK:
+        return {static_cast<int>(Effect::TICK), 8};
+    case CompositePrimitive::NOOP:
+    default:
+        return {INVALID_VALUE, 0};
+    }
+}
+
+int32_t InputFFDevice::emulatedPrimitiveDuration(int primitiveId) {
+    return emulatedPrimitive(primitiveId).durationMs;
+}
+
 int InputFFDevice::playPrimitive(int primitiveId, float amplitude, long *playLengthMs) {
     int32_t tmp;
     int ret = 0;
+
+    if (mEmulatePrimitives) {
+        EmulatedPrimitive ep = emulatedPrimitive(primitiveId);
+        if (ep.effectId == INVALID_VALUE) {
+            if (playLengthMs != NULL)
+                *playLengthMs = 0;
+            return 0;
+        }
+        /*
+         * Near-zero scales are used for texture ramps (e.g. launcher swipe
+         * LOW_TICK sequences); playing them at the floor would buzz, so
+         * skip them.
+         */
+        amplitude = std::clamp(amplitude, 0.0f, 1.0f);
+        if (amplitude < 0.1f) {
+            if (playLengthMs != NULL)
+                *playLengthMs = 0;
+            return 0;
+        }
+        /*
+         * Keep a high floor on the strength: this motor cannot render the
+         * short effects below ~80% at all. The shade (CLICK at 0.5) then
+         * feels like the app drawer (CLICK at 0.7).
+         */
+        float scale = 0.6f + 0.4f * amplitude;
+        mCurrMagnitude = (int16_t)(scale * STRONG_MAGNITUDE);
+        ret = play(ep.effectId, INVALID_VALUE, playLengthMs);
+        if (ret != 0)
+            ALOGE("Failed to play emulated primitive %d", primitiveId);
+        return ret;
+    }
 
     if (primitiveId > MAX_PATTERN_ID) {
         ALOGE("primitive id %d exceeds %d", primitiveId, MAX_PATTERN_ID);
@@ -852,6 +924,17 @@ ndk::ScopedAStatus VibratorOL::getSupportedPrimitives(std::vector<CompositePrimi
         if (stream)
             supported->push_back(p);
 #else
+        /*
+         * Emulated primitives: LOW_TICK is a texture primitive (the
+         * launcher's recents swipe plays ramps of ~50 back to back). Played
+         * as separate TICK effects they come out as a burst of distinct
+         * taps, so don't advertise it and let apps fall back.
+         */
+        if (ff.mEmulatePrimitives) {
+            if (p != CompositePrimitive::LOW_TICK)
+                supported->push_back(p);
+            continue;
+        }
         int32_t durationMs = 0;
         int ret = getPrimitiveDurationFromSysfs(static_cast<uint32_t>(p), &durationMs);
         if (ret >= 0)
@@ -884,6 +967,11 @@ ndk::ScopedAStatus VibratorOL::getPrimitiveDuration(CompositePrimitive primitive
     /* For QMAA compliance */
     if (!ff.isPresent()) {
         *durationMs = 0; /* fake a constant duration for all primitives */
+        return ndk::ScopedAStatus::ok();
+    }
+
+    if (ff.mEmulatePrimitives) {
+        *durationMs = ff.emulatedPrimitiveDuration(primitive_id);
         return ndk::ScopedAStatus::ok();
     }
 
